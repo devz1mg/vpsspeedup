@@ -722,7 +722,8 @@ def https_target(url):
     try:
         ipaddress.ip_address(host)
     except ValueError:
-        fqdn(host)
+        if host != "localhost":
+            fqdn(host)
     # Brackets outside an IPv6 literal are not permitted, even with --globoff.
     need(
         "[" not in u.path and "]" not in u.path and "%" not in host, "Некорректный URL"
@@ -843,6 +844,618 @@ def measure(url, samples, ip, ca):
     result = summarize_pairs(pairs, failed)
     result["pairs_requested"] = samples
     return result
+
+
+def local_socks(value):
+    m = re.fullmatch(r"(\[[0-9a-fA-F:]+\]|[0-9.]+):([0-9]{1,5})", value)
+    need(
+        m,
+        "SOCKS: нужен числовой loopback:порт без авторизации (например, 127.0.0.1:10808).",
+    )
+    try:
+        addr = ipaddress.ip_address(m[1].strip("[]"))
+    except ValueError:
+        raise Error("Некорректный адрес локального SOCKS.") from None
+    need(
+        addr.is_loopback and 0 < int(m[2]) < 65536,
+        "SOCKS разрешён только на loopback и с действительным портом.",
+    )
+    return "socks5h://" + value
+
+
+def object_url(base, path):
+    https_target(base)
+    need(
+        isinstance(path, str)
+        and re.fullmatch(r"/(?:[A-Za-z0-9._~-]+/)*[A-Za-z0-9._~-]+", path)
+        and not any(x in (".", "..") for x in path.split("/")),
+        "--file: нужен путь к публичному тестовому файлу на том же HTTPS-хосте, без query или токена.",
+    )
+    return "https://" + urlsplit(base).netloc + path
+
+
+def check_object(status, headers, size):
+    need(status in (200, 206), f"Файл не отдан: HTTP {status}.")
+    need(
+        headers.get("content-encoding", "identity").lower() == "identity"
+        and "transfer-encoding" not in headers,
+        "Нужен несжатый статический файл с известной длиной.",
+    )
+    need(
+        headers.get("content-type", "").lower().split(";")[0].strip()
+        not in ("text/html", "application/xhtml+xml"),
+        "Страница не является тестовым файлом.",
+    )
+    need(
+        headers.get("content-length") == str(size),
+        "Длина ответа не соответствует --mib. Нужны Range или файл ровно такого размера.",
+    )
+    if status == 206:
+        r = re.fullmatch(r"bytes 0-(\d+)/(\d+)", headers.get("content-range", ""), re.I)
+        need(
+            r and int(r[1]) == size - 1 and int(r[2]) >= size,
+            "Сервер вернул неверный Content-Range.",
+        )
+    else:
+        need("content-range" not in headers, "Неоднозначный полный ответ.")
+
+
+def probe_args(url, family, socks, ip, ca):
+    host, port = https_target(url)
+    args = [
+        "curl",
+        "-q",
+        "--silent",
+        "--globoff",
+        "--proto",
+        "=https",
+        "--connect-timeout",
+        "3",
+        "--http1.1",
+    ]
+    if socks:
+        args += ["--noproxy", "", "--proxy", local_socks(socks)]
+    else:
+        args += ["--noproxy", "*"]
+        if family in ("4", "6"):
+            args += ["-" + family]
+        if ip:
+            try:
+                addr = ipaddress.ip_address(ip)
+            except ValueError:
+                raise Error("--resolve-ip: некорректный IP") from None
+            need(
+                "%" not in ip
+                and not (addr.is_unspecified or addr.is_multicast)
+                and (family == "auto" or str(addr.version) == family),
+                "IP не соответствует семейству/назначению.",
+            )
+            # curl does not need a resolve override for a URL containing the same literal.
+            try:
+                literal = ipaddress.ip_address(host)
+            except ValueError:
+                literal = None
+            if literal is None:
+                args += [
+                    "--resolve",
+                    f"{host}:{port}:"
+                    + ("[" + str(addr) + "]" if addr.version == 6 else str(addr)),
+                ]
+            else:
+                need(
+                    addr == literal,
+                    "IP-литерал в URL отличается от закреплённого адреса.",
+                )
+    if ca:
+        need(Path(ca).is_file(), "Не найден файл CA.")
+        args += ["--cacert", ca]
+    return args
+
+
+def client_head(url, args, pinned=None):
+    fmt = "%{http_code}\t%{remote_ip}\t%{time_namelookup}\t%{time_connect}\t%{time_starttransfer}"
+    t = time.monotonic()
+    row = {"start": t, "error": None, "tcp_ms": None, "ttfb_ms": None, "peer": None}
+    try:
+        r = cmd(
+            [
+                *args,
+                "--max-time",
+                "5",
+                "--head",
+                "--output",
+                os.devnull,
+                "--write-out",
+                fmt,
+                "--url",
+                url,
+            ],
+            timeout=7,
+            check=False,
+        )
+        if r.returncode:
+            row["error"] = {
+                5: "proxy_dns",
+                6: "dns",
+                7: "connect",
+                28: "timeout",
+                35: "tls",
+                60: "certificate",
+                97: "proxy",
+            }.get(r.returncode, "curl_" + str(r.returncode))
+        else:
+            code, peer, dns, conn, first = r.stdout.decode("ascii").strip().split("\t")
+            addr = ipaddress.ip_address(peer)
+            if not 200 <= int(code) < 300:
+                row["error"] = "http_" + code
+            elif pinned and addr != ipaddress.ip_address(pinned):
+                row["error"] = "unexpected_peer"
+            else:
+                tcp = (float(conn) - float(dns)) * 1000
+                ms = float(first) * 1000
+                need(
+                    math.isfinite(ms) and math.isfinite(tcp) and ms >= 0 and tcp >= 0,
+                    "Некорректные времена curl",
+                )
+                row.update(peer=str(addr), tcp_ms=tcp, ttfb_ms=ms)
+    except (Error, ValueError, UnicodeError):
+        row["error"] = "probe_failed"
+    row["stop"] = time.monotonic()
+    return row
+
+
+def client_phase(events, proxied, window=None):
+    from collections import Counter
+
+    rows = [
+        r
+        for r in events
+        if window is None or window[0] <= r["start"] <= r["stop"] <= window[1]
+    ]
+    good = [r for r in rows if not r["error"]]
+
+    def spread(key):
+        values = [r[key] for r in good]
+        summary = stats(values)
+        if summary is not None:
+            summary["min"] = round(min(values), 3)
+            steps = [
+                abs(a[key] - b[key])
+                for a, b in zip(rows, rows[1:])
+                if not a["error"] and not b["error"]
+            ]
+            summary["median_abs_step_ms"] = (
+                round(statistics.median(steps), 3) if steps else None
+            )
+        return summary
+
+    errors = Counter(r["error"] for r in rows if r["error"])
+    return {
+        "probes": len(rows),
+        "successful": len(good),
+        "failed": len(rows) - len(good),
+        "errors": dict(errors),
+        "outside_window": len(events) - len(rows),
+        "tcp_connect_ms": None if proxied else spread("tcp_ms"),
+        "https_ttfb_ms": spread("ttfb_ms"),
+    }
+
+
+def object_headers(stream):
+    # Read only allowlisted response headers. Never log cookies or arbitrary error bodies.
+    total = 0
+    whitelisted = {
+        "content-length",
+        "content-range",
+        "content-type",
+        "content-encoding",
+        "transfer-encoding",
+    }
+
+    def line():
+        nonlocal total
+        s = stream.readline(8193)
+        total += len(s)
+        need(
+            s.endswith(b"\n") and len(s) <= 8192 and total <= 32768,
+            "Нет корректных заголовков у тестового файла.",
+        )
+        return s.rstrip(b"\r\n")
+
+    for _ in range(3):
+        match = re.fullmatch(rb"HTTP/(?:1\.[01]|2|3) (\d{3})(?: .*?)?", line())
+        need(match, "Не получен HTTP-ответ файла.")
+        hdr = {}
+        while True:
+            s = line()
+            if not s:
+                break
+            k, sep, val = s.partition(b":")
+            need(sep, "Некорректный HTTP-заголовок.")
+            key = k.decode("ascii").lower()
+            if key in whitelisted:
+                need(key not in hdr, "Дублирующийся заголовок тестового файла.")
+                hdr[key] = val.strip().decode("ascii")
+        status = int(match[1])
+        if status >= 200:
+            return status, hdr
+    raise Error("Слишком много предварительных ответов.")
+
+
+def read_download(url, args, size, ready, done):
+    received = 0
+    first = None
+    last = None
+    proc = None
+    started = time.monotonic()
+    result = {"status": "failed", "bytes": 0}
+    try:
+        # Application-level read bound also applies to curl versions that cannot cap unknown-length bodies.
+        proc = subprocess.Popen(
+            [
+                *args,
+                "--max-time",
+                "30",
+                "--range",
+                f"0-{size - 1}",
+                "--max-filesize",
+                str(size),
+                "--header",
+                "Accept-Encoding: identity",
+                "--include",
+                "--no-buffer",
+                "--output",
+                "-",
+                "--url",
+                url,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env={k: v for k, v in os.environ.items() if k != "SSLKEYLOGFILE"},
+        )
+        stream = proc.stdout
+        assert stream is not None
+        read_chunk = getattr(stream, "read1", stream.read)
+        status, hdr = object_headers(stream)
+        check_object(status, hdr, size)
+        while True:
+            buf = read_chunk(min(65536, size - received + 1))
+            if not buf:
+                break
+            received += len(buf)
+            last = time.monotonic()
+            need(received <= size, "Превышен лимит тестового файла.")
+            if first is None:
+                first = last
+                ready.set()
+        rc = proc.wait(timeout=3)
+        if rc == 28 and received < size:
+            result["status"] = "partial_timeout"
+        else:
+            need(
+                rc == 0 and received == size,
+                "Загрузка не завершилась или длина отличается от запрошенной.",
+            )
+            result["status"] = "complete"
+    except (Error, OSError, UnicodeError, ValueError, subprocess.TimeoutExpired) as ex:
+        result["reason"] = (
+            str(ex) if isinstance(ex, Error) else "Ошибка чтения тестового файла."
+        )
+    finally:
+        done.set()
+        ready.set()
+        if proc is not None:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            if proc.stdout:
+                proc.stdout.close()
+    result.update(
+        bytes=received, requested_bytes=size, end_to_end_mbps=None, body_seconds=None
+    )
+    if first is not None and last is not None:
+        result["body_seconds"] = round(last - first, 4)
+        if result["status"] == "complete":
+            result["end_to_end_mbps"] = round(
+                received * 8 / 1e6 / max(last - started, 1e-6), 3
+            )
+    return result, (first, last) if first is not None and last is not None else None
+
+
+def client_path(url, file, mib, samples, interval, family, socks, ip, ca):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    need(shutil.which("curl"), "Нужен curl.")
+    https_target(url)
+    need(
+        3 <= samples <= 30 and 0.15 <= interval <= 5 and mib in (1, 4, 8, 16, 32, 64),
+        "Допустимы 3–30 проб, интервал 0.15–5 с и 1/4/8/16/32/64 МиБ.",
+    )
+    need(
+        not socks or (family == "auto" and not ip),
+        "Для socks5h адрес назначения разрешает прокси. Не задавай --family или --resolve-ip.",
+    )
+    need(
+        not ip or family != "both",
+        "Закреплённый IP нельзя сравнивать с обоими семействами.",
+    )
+    target = object_url(url, file) if file else None
+    test_id = hashlib.sha256(
+        json.dumps(
+            [url, file, mib if file else None, samples, interval, family, socks, ip],
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
+    report = {
+        "schema": "vpsspeedup.client/1",
+        "test_id": test_id,
+        "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "samples_requested": samples,
+        "interval_seconds": interval,
+        "mode": "local-socks5h" if socks else "direct-no-application-proxy",
+        "protocol": "HTTPS over TCP, HTTP/1.1",
+        "download_direction": "origin_to_client",
+        "paths": {},
+    }
+    for fam in ("4", "6") if family == "both" else (family,):
+        cfg = probe_args(url, fam, socks, ip, ca)
+        proxy_peer = urlsplit(local_socks(socks)).hostname if socks else None
+        discover = client_head(url, cfg, proxy_peer or ip)
+        path = {
+            "status": "unreachable",
+            "discovery_error": discover["error"],
+            "idle": None,
+            "loaded": None,
+            "download": None,
+            "delta_p95_ms": None,
+        }
+        report["paths"][fam] = path
+        if discover["error"]:
+            continue
+        pinned = None if socks else discover["peer"]
+        if (
+            pinned
+            and fam in ("4", "6")
+            and str(ipaddress.ip_address(pinned).version) != fam
+        ):
+            path["discovery_error"] = "unexpected_address_family"
+            continue
+        cfg = probe_args(url, fam, socks, pinned, ca)
+        fake = bool(
+            pinned
+            and ipaddress.ip_address(pinned) in ipaddress.ip_network("198.18.0.0/15")
+        )
+        if pinned:
+            path["pinned_ip"] = pinned
+            path["address_family"] = ipaddress.ip_address(pinned).version
+            if fake:
+                path["notice"] = (
+                    "Возможен TUN fake-IP; измерение TCP до виртуального адреса не является RTT до VPS."
+                )
+        idle = []
+        for i in range(samples):
+            if i:
+                time.sleep(interval)
+            idle.append(client_head(url, cfg, proxy_peer or pinned))
+        path["idle"] = client_phase(idle, bool(socks) or fake)
+        path["status"] = "partial" if path["idle"]["failed"] else "ok"
+        if not target:
+            continue
+        ready = threading.Event()
+        done = threading.Event()
+        events = []
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            transfer = pool.submit(
+                read_download, target, cfg, mib * 1024 * 1024, ready, done
+            )
+            ready.wait(32)
+            while not done.is_set() and len(events) < samples:
+                events.append(client_head(url, cfg, proxy_peer or pinned))
+                if done.wait(interval):
+                    break
+            dl, window = transfer.result()
+        path["download"] = dl
+        if dl["status"] != "complete":
+            path["status"] = "partial"
+        if window and dl["status"] in ("complete", "partial_timeout"):
+            loaded = client_phase(events, bool(socks) or fake, window)
+            path["loaded"] = loaded
+            if loaded["failed"]:
+                path["status"] = "partial"
+            if min(path["idle"]["successful"], loaded["successful"]) >= 3:
+                path["delta_p95_ms"] = {}
+                for k in ("tcp_connect_ms", "https_ttfb_ms"):
+                    if loaded[k] is not None:
+                        path["delta_p95_ms"][k] = round(
+                            loaded[k]["p95"] - path["idle"][k]["p95"], 3
+                        )
+            else:
+                path["loaded_note"] = (
+                    "Недостаточно проб целиком внутри передачи для сравнения p95."
+                )
+    return report
+
+
+def save_report(path, report):
+    # No clobber and UTF-8, including Windows PowerShell 5.1.
+    with open(
+        path,
+        "x",
+        encoding="utf-8",
+        newline="\n",
+        opener=lambda p, f: os.open(p, f, 0o600),
+    ) as f:
+        json.dump(report, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+
+
+def get_report(path):
+    p = Path(path)
+    need(p.is_file(), "Нет файла отчёта.")
+    with p.open("rb") as f:
+        b = f.read(131073)
+    need(len(b) <= 131072, "Отчёт слишком большой.")
+    return json.loads(b)
+
+
+def client_compare(one, two):
+    need(
+        isinstance(one, dict)
+        and isinstance(two, dict)
+        and one.get("schema") == two.get("schema") == "vpsspeedup.client/1"
+        and one.get("test_id")
+        and one["test_id"] == two.get("test_id")
+        and one.get("mode") == two.get("mode"),
+        "Для A/B нужны два отчёта с одинаковым origin, путём, режимом и параметрами замера.",
+    )
+    need(
+        isinstance(one.get("paths"), dict)
+        and isinstance(two.get("paths"), dict)
+        and one["paths"].keys() == two["paths"].keys(),
+        "Наборы путей различаются.",
+    )
+
+    def diff(a, b):
+        return {
+            "before": a,
+            "after": b,
+            "delta_after_minus_before": round(b - a, 3)
+            if a is not None and b is not None
+            else None,
+        }
+
+    result = {"mode": one["mode"], "paths": {}}
+    for k, a in one["paths"].items():
+        b = two["paths"][k]
+        need(isinstance(a, dict) and isinstance(b, dict), "Повреждён отчёт пути.")
+        row: dict = {"status": "comparable"}
+        result["paths"][k] = row
+        if a.get("pinned_ip") != b.get("pinned_ip"):
+            row["status"] = "different_peer"
+            continue
+        if not a.get("idle") or not b.get("idle"):
+            row.update(
+                status="unreachable_in_at_least_one_run",
+                before=a.get("discovery_error"),
+                after=b.get("discovery_error"),
+            )
+            continue
+        for phase in ("idle", "loaded"):
+            x, y = a.get(phase), b.get(phase)
+            if not x or not y:
+                row[phase] = None
+                continue
+            entry = row[phase] = {
+                "failed_over_probes": [
+                    [x["failed"], x["probes"]],
+                    [y["failed"], y["probes"]],
+                ]
+            }
+            for field in ("tcp_connect_ms", "https_ttfb_ms"):
+
+                def p95(s):
+                    return (
+                        s[field]["p95"]
+                        if s["successful"] >= 3 and s.get(field)
+                        else None
+                    )
+
+                entry["p95_" + field] = diff(p95(x), p95(y))
+
+        def rate(route):
+            d = route.get("download")
+            return d["end_to_end_mbps"] if d and d["status"] == "complete" else None
+
+        row["download_mbps"] = diff(rate(a), rate(b))
+        row["download_status"] = [
+            (r.get("download") or {}).get("status") for r in (a, b)
+        ]
+        if a.get("status") != "ok" or b.get("status") != "ok":
+            row["status"] = "partial_do_not_ignore_failures"
+    return result
+
+
+def ss_sockets(text, available):
+    sockets = {}
+    for line in text.splitlines():
+        cookie = re.search(r"\bsk:([a-fA-F0-9]+)\b", line)
+        acked = re.search(r"\bbytes_acked:(\d+)", line)
+        if not cookie or not acked:
+            continue
+        rtt = re.search(r"\brtt:([0-9]+(?:\.[0-9]+)?)/", line)
+        ret = re.search(r"\bbytes_retrans:(\d+)", line)
+        sockets[cookie[1]] = {
+            "acked": int(acked[1]),
+            "retrans": int(ret[1]) if ret else None,
+            "rtt": float(rtt[1]) if rtt else None,
+            "cc": next((x for x in line.split() if x in available), None),
+        }
+    return sockets
+
+
+def socket_deltas(frames, elapsed):
+    ids = set()
+    algs = set()
+    acked = 0
+    ret = []
+    rtts = []
+    for a, b in zip(frames, frames[1:]):
+        for sid in a.keys() & b.keys():
+            x, y = a[sid], b[sid]
+            delta = y["acked"] - x["acked"]
+            if delta <= 0:
+                continue
+            ids.add(sid)
+            acked += delta
+            if y["rtt"] is not None:
+                rtts.append(y["rtt"])
+            if y["cc"]:
+                algs.add(y["cc"])
+            if (
+                y["retrans"] is not None
+                and x["retrans"] is not None
+                and y["retrans"] >= x["retrans"]
+            ):
+                ret.append(y["retrans"] - x["retrans"])
+    return {
+        "status": "observed" if ids else "no_matched_sending_sockets",
+        "seconds": round(elapsed, 3),
+        "sending_sockets": len(ids),
+        "acked_bytes_observed": acked,
+        "observed_tcp_mbps": round(acked * 8 / elapsed / 1e6, 3)
+        if ids and elapsed > 0
+        else None,
+        "sender_rtt_ms": stats(rtts),
+        "retransmitted_bytes_observed": sum(ret) if ret else None,
+        "congestion_algorithms": sorted(algs),
+    }
+
+
+def observe(port, seconds, peer):
+    need(1 <= port <= 65535 and 2 <= seconds <= 30, "Порт 1–65535, интервал 2–30 с.")
+    expr = f"sport = :{port}"
+    if peer:
+        addr = ipaddress.ip_address(peer)
+        need(
+            "%" not in peer and not addr.is_multicast and not addr.is_unspecified,
+            "Нужен один адрес клиента.",
+        )
+        expr += " and dst " + str(addr)
+    available = set((optional(AVAIL) or "").split())
+    frames = []
+    t = time.monotonic()
+    for i in range(seconds + 1):
+        if i:
+            time.sleep(max(0, t + i - time.monotonic()))
+        frames.append(
+            ss_sockets(
+                out(["ss", "-HtnieO", "state", "established", "( " + expr + " )"]),
+                available,
+            )
+        )
+    return socket_deltas(frames, time.monotonic() - t)
 
 
 def packet_search(cap, probe):
@@ -1096,6 +1709,38 @@ def parser():
     m.add_argument("--pairs", type=int, default=5)
     m.add_argument("--resolve-ip")
     m.add_argument("--ca", help="Доверенный CA для частного стенда")
+    c = s.add_parser(
+        "client",
+        help="Маршрут со стороны реального клиента: простой, отдача, задержка под нагрузкой",
+    )
+    c.add_argument("url", help="Свой HTTPS URL с ответом 2xx на HEAD")
+    c.add_argument(
+        "--file", help="Путь к несжатому статическому файлу на том же origin"
+    )
+    c.add_argument("--mib", type=int, default=16, choices=(1, 4, 8, 16, 32, 64))
+    c.add_argument("--samples", type=int, default=7)
+    c.add_argument("--interval", type=float, default=0.25)
+    c.add_argument("--family", choices=("auto", "4", "6", "both"), default="auto")
+    c.add_argument(
+        "--socks", help="Уже запущенный локальный SOCKS5, например 127.0.0.1:10808"
+    )
+    c.add_argument("--resolve-ip")
+    c.add_argument("--ca")
+    c.add_argument(
+        "--save",
+        metavar="NEW.json",
+        help="Сохранить UTF-8 отчёт; существующий файл не заменяется",
+    )
+    c = s.add_parser("compare", help="Сравнить два клиентских отчёта")
+    c.add_argument("before")
+    c.add_argument("after")
+    c = s.add_parser(
+        "observe",
+        help="Наблюдать фактический TCP RTT и алгоритм отправляющего сокета сервера",
+    )
+    c.add_argument("--port", type=int, default=443)
+    c.add_argument("--seconds", type=int, default=10)
+    c.add_argument("--peer", help="Необязательный точный IP клиента")
     m = s.add_parser("mtu")
     m.add_argument("ip")
     m.add_argument("--ceiling", type=int, default=9000)
@@ -1122,6 +1767,34 @@ def main(argv=None):
         os.environ["PATH"] = (
             "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin"
         )
+    if a.action == "client":
+        if a.save:
+            need(
+                not os.path.lexists(a.save) and Path(a.save).parent.is_dir(),
+                "Для --save выбери новое имя в существующем каталоге.",
+            )
+        result = client_path(
+            a.url,
+            a.file,
+            a.mib,
+            a.samples,
+            a.interval,
+            a.family,
+            a.socks,
+            a.resolve_ip,
+            a.ca,
+        )
+        if a.save:
+            save_report(a.save, result)
+        show(result)
+        return 0 if all(p["status"] == "ok" for p in result["paths"].values()) else 2
+    if a.action == "compare":
+        try:
+            r = client_compare(get_report(a.before), get_report(a.after))
+        except (KeyError, TypeError, AttributeError) as ex:
+            raise Error("Повреждён формат клиентского отчёта.") from ex
+        show(r)
+        return 0
     if a.action == "measure":
         m = measure(a.url, a.pairs, a.resolve_ip, a.ca)
         show(m)
@@ -1130,6 +1803,9 @@ def main(argv=None):
         sys.platform == "linux",
         "Команда ожидает Linux. Клиентский measure доступен и с других ОС.",
     )
+    if a.action == "observe":
+        show(observe(a.port, a.seconds, a.peer))
+        return 0
     if a.action == "mtu":
         m = mtu_probe(a.ip, a.ceiling)
         show(m)
