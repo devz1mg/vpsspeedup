@@ -25,6 +25,7 @@ CC = "net.ipv4.tcp_congestion_control"
 PMTU = "net.ipv4.tcp_mtu_probing"
 TFO = "net.ipv4.tcp_fastopen"
 AVAIL = "net.ipv4.tcp_available_congestion_control"
+ALLOWED = "net.ipv4.tcp_allowed_congestion_control"
 KEYS = (CC, PMTU, TFO)
 STATE = Path("/var/lib/vpsspeedup")
 SYSCONF = Path("/etc/sysctl.d/90-vpsspeedup.conf")
@@ -53,7 +54,7 @@ def cmd(args, *, timeout=8, check=True):
             stdin=subprocess.DEVNULL,
             timeout=timeout,
             env={
-                **os.environ,
+                **{k: v for k, v in os.environ.items() if k != "SSLKEYLOGFILE"},
                 "LC_ALL": "C",
                 "LANG": "C",
                 "SYSTEMD_COLORS": "0",
@@ -90,8 +91,55 @@ def fqdn(s):
 
 
 def kval(k):
-    need(k in (*KEYS, AVAIL), "Неизвестный sysctl")
+    need(k in (*KEYS, AVAIL, ALLOWED), "Неизвестный sysctl")
     return Path("/proc/sys", *k.split(".")).read_text().strip()
+
+
+def optional(k):
+    try:
+        return kval(k)
+    except OSError:
+        return None
+
+
+def allowed_cc():
+    return sorted(set((optional(ALLOWED) or "").split()))
+
+
+def check_cc_policy(st):
+    old = st.get("cc_policy")
+    if old is None:
+        return
+    orig = set(old)
+    actual = set(allowed_cc())
+    need(
+        actual
+        in (
+            orig,
+            orig | {"bbr"},
+            orig | {"bbr", st["before"][CC]},
+            orig | {st["before"][CC]},
+        ),
+        "Список разрешённых TCP-алгоритмов изменён; не перезаписываю.",
+    )
+
+
+def restore_cc_policy(st):
+    old = st.get("cc_policy")
+    if old is None or set(old) == set(allowed_cc()):
+        return
+    check_cc_policy(st)
+    need(
+        old
+        and all(re.fullmatch(r"[A-Za-z0-9_-]{1,32}", k) for k in old)
+        and set(old) <= set(kval(AVAIL).split()),
+        "Старый список алгоритмов не восстановим автоматически",
+    )
+    cmd(["sysctl", "-q", "-w", ALLOWED + "=" + " ".join(old)])
+    need(
+        set(allowed_cc()) == set(old),
+        "Ядро не подтвердило восстановление разрешённых алгоритмов",
+    )
 
 
 def setval(k, v):
@@ -117,6 +165,8 @@ def policy(cc, available, loadable, probe, fastopen, *, bbr, pmtu, tfo):
     if bbr:
         if cc == "bbr":
             notes.append("BBR уже выбран.")
+        elif cc is None:
+            notes.append("Настройка congestion control недоступна; пропущено.")
         elif cc not in ("cubic", "reno"):
             notes.append("Сохранён нестандартный алгоритм перегрузки: " + cc)
         elif "bbr" in available or loadable:
@@ -130,7 +180,9 @@ def policy(cc, available, loadable, probe, fastopen, *, bbr, pmtu, tfo):
             changes[PMTU] = "1"
         else:
             notes.append("Текущий режим PLPMTUD сохранён: " + str(probe))
-    if tfo:
+    if tfo and fastopen is None:
+        notes.append("TCP Fast Open недоступен.")
+    if tfo and fastopen is not None:
         flags = int(fastopen, 0)
         if flags & ~3:
             notes.append("У TFO нестандартная битовая маска: автоизменение пропущено.")
@@ -210,9 +262,15 @@ def dns_snapshot():
     custom = False
     for attr in ("dns", "domain", "default-route", "dnssec", "dnsovertls", "nta"):
         data = out(["resolvectl", attr])
-        groups.append(
-            attr + "\n" + "\n".join(sorted(x.strip() for x in data.splitlines()))
-        )
+        # Some versions include a status block for default-route. Current DNS Server
+        # is runtime selection, initially absent after a restart. The configured
+        # DNS Servers list, order, link associations and security policy must match.
+        stable = [
+            x.strip()
+            for x in data.splitlines()
+            if x.strip() and not x.strip().startswith("Current DNS Server:")
+        ]
+        groups.append(attr + "\n" + "\n".join(stable))
         for line in data.splitlines():
             m = re.match(r"^Link\s+\d+\s+\([^)]*\):\s*(.*)$", line.strip())
             if not m:
@@ -315,14 +373,17 @@ def net_inventory():
 
 
 def create_plan(opt):
-    now = {k: kval(k) for k in KEYS}
-    avail = set(kval(AVAIL).split())
+    now = {k: optional(k) for k in KEYS}
+    avail = set((optional(AVAIL) or "").split())
+    permitted = allowed_cc()
     ver = re.match(r"(\d+)\.(\d+)", platform.release())
     modern = bool(ver and (int(ver[1]), int(ver[2])) >= (4, 20))
     cont = in_container()
     module = bool(
         opt["bbr"]
         and modern
+        and avail
+        and permitted
         and now[CC] in ("reno", "cubic")
         and "bbr" not in avail
         and not cont
@@ -343,6 +404,12 @@ def create_plan(opt):
     dns, note = (
         dns_info(opt["restart_dns"]) if opt["dns"] else (None, "DNS не запрошен")
     )
+    if CC in changes and (not permitted or (cont and "bbr" not in permitted)):
+        changes.pop(CC)
+        module = False
+        notes.append(
+            "Политика разрешённых TCP-алгоритмов недоступна либо глобальна для хоста контейнера; пропускаю BBR."
+        )
     if not modern:
         notes.append(
             "Для ядра до 4.20 автоматический переход на BBR отключён; qdisc не заменяется."
@@ -355,6 +422,7 @@ def create_plan(opt):
         "kernel": platform.release(),
         "container": cont,
         "registered_cc": sorted(avail),
+        "allowed_cc": permitted,
         "current": now,
         "sysctl": changes,
         "module": module,
@@ -386,7 +454,7 @@ def trusted_tree(directory):
             )
 
 
-def atomic(p, data, mode):
+def atomic(p, data, mode, *, exclusive=False):
     trusted_tree(p.parent)
     fd, name = tempfile.mkstemp(prefix=".vpsspeedup-", dir=p.parent)
     try:
@@ -395,7 +463,10 @@ def atomic(p, data, mode):
             f.flush()
             os.chmod(name, mode)
             os.fsync(f.fileno())
-        os.replace(name, p)
+        if exclusive:
+            os.link(name, p)
+        else:
+            os.replace(name, p)
         if os.name == "posix":
             d = os.open(p.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
@@ -426,6 +497,10 @@ def locked():
         yield
     finally:
         os.close(fd)
+
+
+def new_file(p, data):
+    atomic(p, data, 0o644, exclusive=True)
 
 
 def save(st):
@@ -476,6 +551,7 @@ def undo(fault=False):
         need(blob(p) in (None, data), f"{p} изменён вручную; не удаляю")
     restore = same or st["opts"]["persist"]
     if restore:
+        check_cc_policy(st)
         for k, v in after.items():
             need(kval(k) in (v, old[k]), f"{k} изменён вручную; откат остановлен")
     dns = st["dns"]
@@ -494,8 +570,19 @@ def undo(fault=False):
         for k in reversed(list(after)):
             if kval(k) != old[k]:
                 setval(k, old[k])
+        restore_cc_policy(st)
     if notify:
-        dns_reload(dns["method"])
+        if (
+            fault
+            and dns["method"] == "restart"
+            and cmd(["systemctl", "is-active", "--quiet", UNIT], check=False).returncode
+            and not cmd(
+                ["systemctl", "is-failed", "--quiet", UNIT], check=False
+            ).returncode
+        ):
+            cmd(["systemctl", "start", UNIT], timeout=20)
+        else:
+            dns_reload(dns["method"])
         dns_verify(dns["routes"], st["opts"]["dns_probe"])
     (STATE / "state.json").unlink()
     return "restored"
@@ -520,7 +607,13 @@ def apply_plan(pl, opts):
             "Состояние отличается от записанного. Автоперезапись запрещена.",
         )
         if prior["dns"]:
-            need(cache_setting() == "yes", "Политика кэширования изменилась")
+            need(
+                cache_setting() == "yes"
+                and stub_only(Path("/etc/resolv.conf").read_text()),
+                "Политика кэширования изменилась",
+            )
+            dns_verify(prior["dns"]["routes"], opts["dns_probe"])
+        check_cc_policy(prior)
         return "already-applied"
     changes = pl["sysctl"].copy()
     dns = pl["dns_action"]
@@ -537,6 +630,11 @@ def apply_plan(pl, opts):
             "План DNS устарел",
         )
         dns_health(opts["dns_probe"])
+    if CC in changes and "allowed_cc" in pl:
+        need(
+            allowed_cc() == pl["allowed_cc"],
+            "Политика congestion control изменилась с момента плана",
+        )
     if pl["module"]:
         r = cmd(["modprobe", "-b", "tcp_bbr"], check=False)
         if r.returncode or "bbr" not in kval(AVAIL).split():
@@ -551,6 +649,7 @@ def apply_plan(pl, opts):
         "opts": opts,
         "before": before,
         "after": changes,
+        "cc_policy": pl.get("allowed_cc") if CC in changes else None,
         "dns": dns,
         "dns_sent": False,
         "boot": boot(),
@@ -563,7 +662,7 @@ def apply_plan(pl, opts):
             setval(k, v)
         for f, data in managed(st).items():
             need(blob(f) is None, f"Файл появился во время применения: {f}")
-            atomic(f, data, 0o644)
+            new_file(f, data)
             need(blob(f) == data, f"Запись {f} не подтверждена")
         if dns:
             need(
@@ -574,6 +673,7 @@ def apply_plan(pl, opts):
             save(st)
             dns_reload(dns["method"])
             dns_verify(dns["routes"], opts["dns_probe"])
+        check_cc_policy(st)
         st["phase"] = "applied"
         save(st)
         return "applied"
@@ -850,6 +950,72 @@ def mtu_probe(ip, ceiling):
     return result
 
 
+def dns_servers(name, n, servers):
+    fqdn(name)
+    need(
+        1 <= len(servers) <= 3 and len(set(servers)) == len(servers) and 2 <= n <= 8,
+        "1–3 различных DNS-сервера, 2–8 запросов на каждый",
+    )
+    for s in servers:
+        try:
+            addr = ipaddress.ip_address(s)
+        except ValueError:
+            raise Error("Адрес DNS должен быть числовым") from None
+        need(
+            "%" not in s
+            and not addr.is_multicast
+            and not addr.is_unspecified
+            and s != "255.255.255.255",
+            "Нужен unicast IP DNS-сервера",
+        )
+    need(shutil.which("dig"), "Для сравнения конкретных DNS установи dnsutils (dig).")
+    samples = {s: [] for s in servers}
+    for i in range(n):
+        # Rotate the first server to avoid always warming in the same order.
+        for s in servers[i % len(servers) :] + servers[: i % len(servers)]:
+            r = cmd(
+                [
+                    "dig",
+                    "-r",
+                    "@" + s,
+                    "-q",
+                    name + ".",
+                    "-t",
+                    "A",
+                    "+nosearch",
+                    "+time=2",
+                    "+tries=1",
+                    "+noall",
+                    "+comments",
+                    "+stats",
+                ],
+                timeout=5,
+                check=False,
+            )
+            m = re.search(rb";; Query time: (\d+) msec", r.stdout)
+            ok = (
+                not r.returncode
+                and m
+                and b"status: NOERROR," in r.stdout
+                and re.search(rb"\bANSWER: [1-9]\d*", r.stdout)
+            )
+            samples[s].append(int(m[1]) if ok else None)
+    rows = {}
+    for s, series in samples.items():
+        valid = [x for x in series if x is not None]
+        rows[s] = {
+            "first_ms": series[0],
+            "p50_ms": statistics.median(valid) if valid else None,
+            "failed": n - len(valid),
+            "samples": n,
+        }
+    return {
+        "servers": rows,
+        "failed": sum(x["failed"] for x in rows.values()),
+        "scope": "same public name; no changes to DNS servers",
+    }
+
+
 def dns_bench(name, n):
     fqdn(name)
     need(2 <= n <= 20, "Нужно 2–20 запросов")
@@ -936,6 +1102,11 @@ def parser():
     m = s.add_parser("dns-test")
     m.add_argument("name")
     m.add_argument("--samples", type=int, default=5)
+    m.add_argument(
+        "--server",
+        action="append",
+        help="Сравнить до трёх явно заданных DNS (dig), не назначая их системе",
+    )
     return p
 
 
@@ -964,7 +1135,11 @@ def main(argv=None):
         show(m)
         return 2 if m["status"] == "inconclusive" else 0
     if a.action == "dns-test":
-        m = dns_bench(a.name, a.samples)
+        m = (
+            dns_servers(a.name, a.samples, a.server)
+            if a.server
+            else dns_bench(a.name, a.samples)
+        )
         show(m)
         return 2 if m["failed"] else 0
     if a.action == "plan":
@@ -973,8 +1148,8 @@ def main(argv=None):
     if a.action == "status":
         result = {
             "kernel": platform.release(),
-            "sysctl": {k: kval(k) for k in KEYS},
-            "registered_cc": kval(AVAIL).split(),
+            "sysctl": {k: optional(k) for k in KEYS},
+            "registered_cc": (optional(AVAIL) or "").split(),
             "interfaces_and_qdiscs": net_inventory(),
             "dns": dns_info(False)[1],
         }
@@ -1003,6 +1178,10 @@ def main(argv=None):
         raise KeyboardInterrupt()
 
     signal.signal(signal.SIGTERM, stop)
+    if a.action == "apply" and in_container() and not a.allow_container:
+        raise Error(
+            "Обнаружен контейнер; без --allow-container настройки и журнал не создаются."
+        )
     with locked():
         if a.action == "rollback":
             show({"result": undo()})

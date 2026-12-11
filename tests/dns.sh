@@ -30,6 +30,7 @@ getent ahostsv4 "$name" >/dev/null; count=$(wc -c </run/ci-upstream-A)
 for _ in {1..5}; do getent ahostsv4 "$name" >/dev/null; done
 after=$(wc -c </run/ci-upstream-A); [[ $after == "$count" ]]; echo "PASS: five warm DNS lookups; zero additional A queries to the actual upstream"
 p dns-test "$name" --samples 4
+p dns-test "$name" --server 127.0.0.9 --samples 2 | python3 -c 'import json,sys;r=json.load(sys.stdin);assert r["failed"]==0 and r["servers"]["127.0.0.9"]["p50_ms"] is not None'
 p rollback; [[ ! -e /run/systemd/resolved.conf.d/90-vpsspeedup-cache.conf ]]
 count=$(wc -c </run/ci-upstream-A); for _ in {1..3}; do getent ahostsv4 "$name" >/dev/null; done
 [[ $(wc -c </run/ci-upstream-A) -gt $count ]]; [[ $(sha256sum /etc/resolv.conf) == "$resolver" && $(resolvectl dns; resolvectl domain) == "$routes" ]]

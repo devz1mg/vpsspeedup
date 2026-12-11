@@ -5,16 +5,18 @@ set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 p() { python3 vpsspeedup.py "$@"; }
 t=$(mktemp -d /root/vpsspeedup-ci.XXXXXX);pid='';cc=$(sysctl -n net.ipv4.tcp_congestion_control);mt=$(sysctl -n net.ipv4.tcp_mtu_probing);fo=$(sysctl -n net.ipv4.tcp_fastopen)
+original_allowed=$(sysctl -n net.ipv4.tcp_allowed_congestion_control)
 cleanup() {
   set +e; if [[ -n $pid ]]; then kill "$pid"; wait "$pid"; fi
   for n in client router server; do ip netns del "vs-ci-$n" >/dev/null 2>&1; done
   if [[ -f /var/lib/vpsspeedup/state.json ]]; then p rollback; fi
-  sysctl -q -w net.ipv4.tcp_congestion_control="$cc" net.ipv4.tcp_mtu_probing="$mt" net.ipv4.tcp_fastopen="$fo"; rm -rf -- "$t"
+  sysctl -q -w net.ipv4.tcp_congestion_control="$cc" net.ipv4.tcp_mtu_probing="$mt" net.ipv4.tcp_fastopen="$fo" net.ipv4.tcp_allowed_congestion_control="$original_allowed"; rm -rf -- "$t"
 }
 trap cleanup EXIT
 inventory() { python3 -c 'import vpsspeedup as v,json;print(json.dumps(v.net_inventory(),sort_keys=True))'; }
 inv=$(inventory);dns=$(sha256sum /etc/resolv.conf)
-sysctl -q -w net.ipv4.tcp_congestion_control=cubic net.ipv4.tcp_mtu_probing=0 net.ipv4.tcp_fastopen=1
+sysctl -q -w net.ipv4.tcp_congestion_control=cubic net.ipv4.tcp_mtu_probing=0 net.ipv4.tcp_fastopen=1 net.ipv4.tcp_allowed_congestion_control='reno cubic'
+allowed_before=$(sysctl -n net.ipv4.tcp_allowed_congestion_control | tr " " "\n" | sort -u)
 p plan --no-dns --tfo --persist; p apply --no-dns --tfo --persist
 python3 -c 'import socket; s=socket.socket(); cc=s.getsockopt(socket.IPPROTO_TCP,socket.TCP_CONGESTION,32).split(b"\0")[0];print("new socket TCP_CONGESTION:",cc.decode());assert cc==b"bbr"'
 [[ $(sysctl -n net.ipv4.tcp_mtu_probing) == 1 && $(sysctl -n net.ipv4.tcp_fastopen) == 3 && -f /etc/sysctl.d/90-vpsspeedup.conf ]]
@@ -22,6 +24,7 @@ p apply --no-dns --tfo --persist | python3 -c 'import json,sys;assert json.load(
 sysctl -q -w net.ipv4.tcp_mtu_probing=2; if p rollback; then exit 4; fi
 [[ $(sysctl -n net.ipv4.tcp_mtu_probing) == 2 ]]; sysctl -q -w net.ipv4.tcp_mtu_probing=1; p rollback
 [[ $(sysctl -n net.ipv4.tcp_congestion_control) == cubic && $(sysctl -n net.ipv4.tcp_mtu_probing) == 0 && $(sysctl -n net.ipv4.tcp_fastopen) == 1 && ! -e /etc/sysctl.d/90-vpsspeedup.conf ]]
+[[ $(sysctl -n net.ipv4.tcp_allowed_congestion_control | tr " " "\n" | sort -u) == "$allowed_before" ]]
 [[ $(inventory) == "$inv" && $(sha256sum /etc/resolv.conf) == "$dns" ]]; echo 'PASS: BBR on a new actual TCP socket, PMTU, TFO, persistence, drift refusal, exact rollback'
 # Only the test namespaces receive these links, queues and routes. No host route changes.
 for n in client router server; do ip netns add "vs-ci-$n"; ip -n "vs-ci-$n" link set lo up; done
