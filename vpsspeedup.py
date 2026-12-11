@@ -1332,7 +1332,11 @@ def client_compare(one, two):
         need(isinstance(a, dict) and isinstance(b, dict), "Повреждён отчёт пути.")
         row: dict = {"status": "comparable"}
         result["paths"][k] = row
-        if a.get("pinned_ip") != b.get("pinned_ip"):
+        if (
+            a.get("pinned_ip")
+            and b.get("pinned_ip")
+            and a["pinned_ip"] != b["pinned_ip"]
+        ):
             row["status"] = "different_peer"
             continue
         if not a.get("idle") or not b.get("idle"):

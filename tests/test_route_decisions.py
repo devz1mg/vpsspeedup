@@ -25,6 +25,31 @@ class RouteDecisions(unittest.TestCase):
         )
         self.assertEqual(r["paths"]["4"]["status"], "different_peer")
 
+    def test_an_unreachable_after_run_is_not_reported_as_a_peer_change(self):
+        before = {
+            "schema": "vpsspeedup.client/1",
+            "mode": "direct-no-application-proxy",
+            "test_id": "same",
+            "paths": {
+                "4": {"pinned_ip": "192.0.2.1", "idle": {"probes": 5}, "status": "ok"}
+            },
+        }
+        after = {
+            **before,
+            "paths": {
+                "4": {
+                    "status": "unreachable",
+                    "idle": None,
+                    "discovery_error": "timeout",
+                }
+            },
+        }
+        row = v.client_compare(before, after)["paths"]["4"]
+        self.assertEqual(
+            (row["status"], row["after"]),
+            ("unreachable_in_at_least_one_run", "timeout"),
+        )
+
     def test_save_never_clobbers_an_existing_report(self):
         self.assertTrue(hasattr(v, "save_report"), "missing portable report output")
         with tempfile.TemporaryDirectory() as d:
