@@ -21,6 +21,7 @@ allowed_before=$(sysctl -n net.ipv4.tcp_allowed_congestion_control | tr " " "\n"
 p plan --no-dns --tfo --persist; p apply --no-dns --tfo --persist
 python3 -c 'import socket; s=socket.socket(); cc=s.getsockopt(socket.IPPROTO_TCP,socket.TCP_CONGESTION,32).split(b"\0")[0];print("new socket TCP_CONGESTION:",cc.decode());assert cc==b"bbr"'
 [[ $(sysctl -n net.ipv4.tcp_mtu_probing) == 1 && $(sysctl -n net.ipv4.tcp_fastopen) == 3 && -f /etc/sysctl.d/90-vpsspeedup.conf ]]
+[[ $(sysctl -n net.ipv4.tcp_slow_start_after_idle) == 0 && $(sysctl -n net.ipv4.tcp_notsent_lowat) -le 131072 ]]
 p apply --no-dns --tfo --persist | python3 -c 'import json,sys;assert json.load(sys.stdin)["result"]=="already-applied"'
 sysctl -q -w net.ipv4.tcp_mtu_probing=2; if p rollback; then exit 4; fi
 [[ $(sysctl -n net.ipv4.tcp_mtu_probing) == 2 ]]; sysctl -q -w net.ipv4.tcp_mtu_probing=1; p rollback

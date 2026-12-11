@@ -20,7 +20,7 @@ fi
 resolver=$(sha256sum /etc/resolv.conf); routes=$(resolvectl dns; resolvectl domain)
 dns_state() { for v in dns domain default-route dnssec dnsovertls nta; do printf '\n%s\n' "$v"; resolvectl "$v"; done; }
 dns_state > /run/ci-policy-before
-opts=(--allow-container --no-bbr --no-pmtu --restart-dns --dns-probe "$name")
+opts=(--allow-container --no-bbr --no-pmtu --no-tune --restart-dns --dns-probe "$name")
 p plan "${opts[@]}" | python3 -c 'import json,sys;a=json.load(sys.stdin);print(a["notes"]);assert a["dns_action"]'
 if ! p apply "${opts[@]}"; then
    dns_state > /run/ci-policy-after; diff -u /run/ci-policy-before /run/ci-policy-after || :; exit 8

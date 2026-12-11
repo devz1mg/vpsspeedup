@@ -24,9 +24,41 @@ from urllib.parse import urlsplit
 CC = "net.ipv4.tcp_congestion_control"
 PMTU = "net.ipv4.tcp_mtu_probing"
 TFO = "net.ipv4.tcp_fastopen"
+SS_IDLE = "net.ipv4.tcp_slow_start_after_idle"
+NOTSENT = "net.ipv4.tcp_notsent_lowat"
+RMEM_MAX = "net.core.rmem_max"
+WMEM_MAX = "net.core.wmem_max"
+TCP_RMEM = "net.ipv4.tcp_rmem"
+TCP_WMEM = "net.ipv4.tcp_wmem"
+DEF_QDISC = "net.core.default_qdisc"
+SOMAXCONN = "net.core.somaxconn"
+SYN_BACKLOG = "net.ipv4.tcp_max_syn_backlog"
+NETDEV_BACKLOG = "net.core.netdev_max_backlog"
+KA_TIME = "net.ipv4.tcp_keepalive_time"
+KA_INTVL = "net.ipv4.tcp_keepalive_intvl"
+KA_PROBES = "net.ipv4.tcp_keepalive_probes"
+FIN_TIMEOUT = "net.ipv4.tcp_fin_timeout"
 AVAIL = "net.ipv4.tcp_available_congestion_control"
 ALLOWED = "net.ipv4.tcp_allowed_congestion_control"
-KEYS = (CC, PMTU, TFO)
+KEYS = (
+    CC,
+    PMTU,
+    TFO,
+    SS_IDLE,
+    NOTSENT,
+    RMEM_MAX,
+    WMEM_MAX,
+    TCP_RMEM,
+    TCP_WMEM,
+    DEF_QDISC,
+    SOMAXCONN,
+    SYN_BACKLOG,
+    NETDEV_BACKLOG,
+    KA_TIME,
+    KA_INTVL,
+    KA_PROBES,
+    FIN_TIMEOUT,
+)
 STATE = Path("/var/lib/vpsspeedup")
 SYSCONF = Path("/etc/sysctl.d/90-vpsspeedup.conf")
 DNS_NAME = "90-vpsspeedup-cache.conf"
@@ -92,7 +124,7 @@ def fqdn(s):
 
 def kval(k):
     need(k in (*KEYS, AVAIL, ALLOWED), "Неизвестный sysctl")
-    return Path("/proc/sys", *k.split(".")).read_text().strip()
+    return " ".join(Path("/proc/sys", *k.split(".")).read_text().split())
 
 
 def optional(k):
@@ -144,7 +176,8 @@ def restore_cc_policy(st):
 
 def setval(k, v):
     need(
-        k in KEYS and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,32}", v)),
+        k in KEYS
+        and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,32}(?: [0-9]{1,12}){0,2}", v)),
         "Недопустимый sysctl",
     )
     cmd(["sysctl", "-q", "-w", f"{k}={v}"])
@@ -188,6 +221,80 @@ def policy(cc, available, loadable, probe, fastopen, *, bbr, pmtu, tfo):
             notes.append("У TFO нестандартная битовая маска: автоизменение пропущено.")
         elif not flags & 2:
             changes[TFO] = str(flags | 2)
+    return changes, notes
+
+
+def ram_mib():
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            m = re.match(r"^MemTotal:\s+(\d+)\s+kB$", line.strip())
+            if m:
+                return int(m[1]) // 1024
+    except OSError:
+        return None
+    return None
+
+
+def _parse_int(val):
+    if val is None or not re.fullmatch(r"\d+", str(val).strip()):
+        return None
+    return int(val)
+
+
+def _parse_triple(val):
+    if val is None:
+        return None
+    parts = str(val).split()
+    if len(parts) != 3 or not all(re.fullmatch(r"\d+", p) for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def tuning_policy(current, mem_mib, *, tune=True):
+    if not tune:
+        return {}, []
+    changes = {}
+    notes = []
+    if mem_mib is not None and mem_mib >= 2048:
+        cap = 16777216
+    elif mem_mib is not None and mem_mib >= 1024:
+        cap = 8388608
+    else:
+        cap = 4194304
+    if current.get(SS_IDLE) == "1":
+        changes[SS_IDLE] = "0"
+    notsent = _parse_int(current.get(NOTSENT))
+    if notsent is not None and notsent > 131072:
+        changes[NOTSENT] = "131072"
+    for key in (RMEM_MAX, WMEM_MAX):
+        v = _parse_int(current.get(key))
+        if v is not None and v < cap:
+            changes[key] = str(cap)
+    for key, mid_floor in ((TCP_RMEM, 131072), (TCP_WMEM, 65536)):
+        t = _parse_triple(current.get(key))
+        if t is not None and t[2] < cap:
+            changes[key] = f"{t[0]} {max(t[1], mid_floor)} {cap}"
+    if current.get(DEF_QDISC) == "pfifo_fast":
+        changes[DEF_QDISC] = "fq"
+    for key in (SOMAXCONN, SYN_BACKLOG, NETDEV_BACKLOG):
+        v = _parse_int(current.get(key))
+        if v is not None and v < 4096:
+            changes[key] = "4096"
+    for key, limit in (
+        (KA_TIME, 600),
+        (KA_INTVL, 30),
+        (KA_PROBES, 5),
+        (FIN_TIMEOUT, 30),
+    ):
+        v = _parse_int(current.get(key))
+        if v is not None and v > limit:
+            changes[key] = str(limit)
+    if changes:
+        notes.append(
+            f"Сетевой профиль: потолок TCP-буферов {cap // (1024 * 1024)} МиБ"
+            + (f" (RAM {mem_mib} МиБ)" if mem_mib is not None else "")
+            + ", без сброса cwnd после простоя и с ограничением очереди отправки."
+        )
     return changes, notes
 
 
@@ -401,6 +508,16 @@ def create_plan(opt):
         pmtu=opt["pmtu"],
         tfo=opt["tfo"],
     )
+    mem = ram_mib()
+    if opt.get("tune", True):
+        if cont:
+            notes.append(
+                "В контейнере глобальные TCP-буферы и очереди хоста не изменяются."
+            )
+        else:
+            t_changes, t_notes = tuning_policy(now, mem, tune=True)
+            changes.update(t_changes)
+            notes.extend(t_notes)
     dns, note = (
         dns_info(opt["restart_dns"]) if opt["dns"] else (None, "DNS не запрошен")
     )
@@ -421,6 +538,7 @@ def create_plan(opt):
     return {
         "kernel": platform.release(),
         "container": cont,
+        "ram_mib": mem,
         "registered_cc": sorted(avail),
         "allowed_cc": permitted,
         "current": now,
@@ -1660,6 +1778,7 @@ def options(a):
         "bbr": not a.no_bbr,
         "pmtu": not a.no_pmtu,
         "dns": not a.no_dns,
+        "tune": not a.no_tune,
         "restart_dns": a.restart_dns,
         "dns_probe": fqdn(a.dns_probe),
         "tfo": a.tfo,
@@ -1681,6 +1800,11 @@ def parser():
         q.add_argument("--no-bbr", action="store_true")
         q.add_argument("--no-pmtu", action="store_true")
         q.add_argument("--no-dns", action="store_true")
+        q.add_argument(
+            "--no-tune",
+            action="store_true",
+            help="Не менять TCP-буферы, slow_start_after_idle, notsent_lowat, backlog и keepalive",
+        )
         q.add_argument(
             "--restart-dns",
             action="store_true",
