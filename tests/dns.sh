@@ -18,9 +18,14 @@ if ! getent ahostsv4 "$name" >/dev/null; then
   resolvectl status || :; resolvectl query --type=A "$name" || :; exit 7
 fi
 resolver=$(sha256sum /etc/resolv.conf); routes=$(resolvectl dns; resolvectl domain)
+dns_state() { for v in dns domain default-route dnssec dnsovertls nta; do printf '\n%s\n' "$v"; resolvectl "$v"; done; }
+dns_state > /run/ci-policy-before
 opts=(--allow-container --no-bbr --no-pmtu --restart-dns --dns-probe "$name")
 p plan "${opts[@]}" | python3 -c 'import json,sys;a=json.load(sys.stdin);print(a["notes"]);assert a["dns_action"]'
-p apply "${opts[@]}"; p apply "${opts[@]}" | python3 -c 'import json,sys;assert json.load(sys.stdin)["result"]=="already-applied"'
+if ! p apply "${opts[@]}"; then
+   dns_state > /run/ci-policy-after; diff -u /run/ci-policy-before /run/ci-policy-after || :; exit 8
+fi
+p apply "${opts[@]}" | python3 -c 'import json,sys;assert json.load(sys.stdin)["result"]=="already-applied"'
 getent ahostsv4 "$name" >/dev/null; count=$(wc -c </run/ci-upstream-A)
 for _ in {1..5}; do getent ahostsv4 "$name" >/dev/null; done
 after=$(wc -c </run/ci-upstream-A); [[ $after == "$count" ]]; echo "PASS: five warm DNS lookups; zero additional A queries to the actual upstream"
