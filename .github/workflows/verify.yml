@@ -1,0 +1,39 @@
+name: Linux verification
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  transport:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Distribution tools
+        run: sudo apt-get -qq update && sudo apt-get -qq install -y nginx openssl iproute2 iputils-ping kmod
+      - name: Kernel apply/readback/rollback, routed MTU and HTTPS reuse
+        run: sudo env VPSSPEEDUP_DISPOSABLE=YES bash tests/linux.sh
+  resolver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build disposable systemd userspace
+        run: docker build -t vpsspeedup-resolved-ci -f tests/Dockerfile tests
+      - name: Real DNS cache, health checks, routing preservation and rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f vpsdns >/dev/null 2>&1 || true' EXIT
+          docker run -d --name vpsdns --privileged --network none --cgroupns private --tmpfs /run --tmpfs /run/lock --tmpfs /tmp --volume "$PWD:/src:ro" vpsspeedup-resolved-ci
+          for i in {1..60}; do
+            if docker exec vpsdns systemctl show -p Version --value >/dev/null 2>&1; then break; fi
+            if [[ $(docker inspect -f '{{.State.Running}}' vpsdns) != true ]]; then docker logs vpsdns; exit 1; fi
+            sleep 1
+          done
+          docker exec -w /src -e VPSSPEEDUP_DISPOSABLE=YES vpsdns bash tests/dns.sh

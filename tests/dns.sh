@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ ${VPSSPEEDUP_DISPOSABLE:-} == YES && -e /.dockerenv && $(id -u) == 0 && ! -e /var/lib/vpsspeedup/state.json ]] || exit 3
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+p() { python3 vpsspeedup.py "$@"; }
+mkdir -p /run/systemd/resolved.conf.d
+printf '[Resolve]\nDNS=127.0.0.9\nDomains=~.\nFallbackDNS=\nCacheFromLocalhost=yes\nDNSSEC=no\nDNSOverTLS=no\nCache=no\n' > /run/systemd/resolved.conf.d/70-ci.conf
+printf 'nameserver 127.0.0.53\n' > /etc/resolv.conf
+python3 tests/dns_fixture.py & fixture=$!; trap 'kill "$fixture" 2>/dev/null || true' EXIT
+systemctl restart systemd-resolved
+name=lab.vpsspeedup.test
+for _ in {1..12}; do if getent ahostsv4 "$name" >/dev/null; then break; fi; sleep .2; done
+getent ahostsv4 "$name" >/dev/null
+resolver=$(sha256sum /etc/resolv.conf); routes=$(resolvectl dns; resolvectl domain)
+opts=(--allow-container --no-bbr --no-pmtu --restart-dns --dns-probe "$name")
+p plan "${opts[@]}" | python3 -c 'import json,sys;a=json.load(sys.stdin);print(a["notes"]);assert a["dns_action"]'
+p apply "${opts[@]}"; p apply "${opts[@]}" | python3 -c 'import json,sys;assert json.load(sys.stdin)["result"]=="already-applied"'
+getent ahostsv4 "$name" >/dev/null; count=$(wc -c </run/ci-upstream-A)
+for _ in {1..5}; do getent ahostsv4 "$name" >/dev/null; done
+after=$(wc -c </run/ci-upstream-A); [[ $after == "$count" ]]; echo "PASS: five warm DNS lookups; zero additional A queries to the actual upstream"
+p dns-test "$name" --samples 4
+p rollback; [[ ! -e /run/systemd/resolved.conf.d/90-vpsspeedup-cache.conf ]]
+count=$(wc -c </run/ci-upstream-A); for _ in {1..3}; do getent ahostsv4 "$name" >/dev/null; done
+[[ $(wc -c </run/ci-upstream-A) -gt $count ]]; [[ $(sha256sum /etc/resolv.conf) == "$resolver" && $(resolvectl dns; resolvectl domain) == "$routes" ]]
+echo 'PASS: cache policy restored, upstream queried again, resolver path and DNS routing unchanged'
